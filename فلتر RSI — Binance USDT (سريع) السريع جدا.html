@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<!-- saved from url=(0081)file:///C:/Users/RW/Downloads/%D9%81%D9%84%D8%AA%D8%B1_RSI_Binance_USDT_fast.html -->
+<html lang="ar" dir="rtl"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>فلتر RSI — Binance USDT (سريع)</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;background:#f4f6fb;color:#111;padding:14px}
+  .card{max-width:1100px;margin:auto;background:#fff;padding:14px;border-radius:8px;border:1px solid #e1e5ee}
+  h2{margin:0 0 8px 0;color:#0b5ed7}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+  label{font-size:13px;color:#333}
+  input[type=number], select{padding:6px;border:1px solid #ccd0da;border-radius:6px}
+  button{padding:8px 12px;border-radius:6px;border:0;background:#0b5ed7;color:white;cursor:pointer}
+  button.ghost{background:#eef2fb;color:#0b5ed7;border:1px solid:#d6e1e8}
+  table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px}
+  th,td{padding:8px;border-bottom:1px solid #eef2fb;text-align:center}
+  thead th{background:#f1f5fb;color:#0b5ed7}
+  .log{margin-top:10px;padding:8px;background:#fafbff;border-radius:6px;height:160px;overflow:auto;font-size:12px;color:#123}
+  .muted{color:#6b7280}
+  .right{margin-left:auto}
+  .spinner{display:inline-block;width:14px;height:14px;border:3px solid #e6eefb;border-top-color:#0b5ed7;border-radius:50%;animation:spin 1s linear infinite;vertical-align:middle}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .badge{padding:4px 8px;border-radius:6px;background:#e9f7ef;color:#087f3a;font-weight:700}
+  .small{font-size:12px;color:#6b7280}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>فلتر RSI — أزواج USDT (5m &amp; 15m) — نسخة سريعة</h2>
+    <div class="controls">
+      <label>أقصى عدد للأزواج: <input id="maxPairs" type="number" value="436" min="10" max="1000"></label>
+      <label>حجم التوازي (عدد الطلبات المتزامنة): <input id="concurrency" type="number" value="10" min="1" max="50"></label>
+      <label>تأخير بين مجموعات الطلبات (ملليثانية): <input id="chunkDelay" type="number" value="60" min="10" max="1000"></label>
+      <button id="startBtn">بدء الفحص</button>
+      <button id="stopBtn" class="ghost">إيقاف</button>
+      <button id="refreshBtn" class="ghost">تحديث يدوي</button>
+      <label class="right"><input id="soundToggle" type="checkbox" checked=""> تشغيل الصوت</label>
+    </div>
+
+    <div style="display:flex;gap:12px;align-items:center">
+      <div>الحالة: <span id="status">جاري جلب قائمة الأزواج...</span></div>
+      <div class="small" style="margin-left:auto">سيظهر فقط الأزواج التي لديها RSI ≥ <span id="rsiThresholdLabel">70</span> على 5m/15m</div>
+    </div>
+
+    <div style="display:flex;gap:12px;align-items:center;margin-top:8px">
+      <div>أخر فحص: <span id="lastScan">-</span></div>
+      <div>زمن آخر فحص: <span id="lastDuration">-</span> ثانية</div>
+      <div>مباريات حالية: <span id="matchesCount">0</span></div>
+    </div>
+
+    <table id="resultsTable" aria-live="polite">
+      <thead>
+        <tr><th>الزوج</th><th>السعر</th><th>RSI (5m)</th><th>RSI (15m)</th><th>السيولة 24h (Quote)</th></tr>
+      </thead>
+      <tbody id="resultsBody"><tr><td colspan="5">جاري الفحص...</td></tr></tbody>
+    </table>
+
+    <div class="log" id="log">[6:52:22 AM] خطأ عام: Failed to fetch\n[6:52:19 AM] Start manual scan\nجاهز.</div>
+    <audio id="ding"><source src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=" type="audio/wav"></audio>
+  </div>
+
+<script>
+// ---- إعدادات ----
+const API_BASE = 'https://api.binance.com/api/v3';
+const RSI_THRESHOLD = 70; // ثابت كما طلبت
+const AUTO_REFRESH_MS = 60 * 1000; // 1 دقيقة
+
+// ---- عناصر DOM ----
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const refreshBtn = document.getElementById('refreshBtn');
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const resultsBody = document.getElementById('resultsBody');
+const lastScanEl = document.getElementById('lastScan');
+const lastDurationEl = document.getElementById('lastDuration');
+const matchesCountEl = document.getElementById('matchesCount');
+const maxPairsInput = document.getElementById('maxPairs');
+const concurrencyInput = document.getElementById('concurrency');
+const chunkDelayInput = document.getElementById('chunkDelay');
+const soundToggle = document.getElementById('soundToggle');
+const ding = document.getElementById('ding');
+document.getElementById('rsiThresholdLabel').textContent = RSI_THRESHOLD;
+
+// ---- حالة التشغيل ----
+let abortController = null;
+let autoTimer = null;
+
+// ---- أدوات ----
+function log(msg){ const t=new Date().toLocaleTimeString(); logEl.innerText = '['+t+'] '+msg + '\\n' + logEl.innerText; }
+function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+// حساب RSI بسيط
+function computeRSI(closes, period=14){
+  if (closes.length <= period) return null;
+  let gains=0, losses=0;
+  for(let i=closes.length-period; i<closes.length; i++){
+    const diff = closes[i] - closes[i-1];
+    if (diff>0) gains += diff; else losses += Math.abs(diff);
+  }
+  const avgGain = gains/period;
+  const avgLoss = losses/period;
+  if (avgLoss === 0) return 100;
+  const rs = avgGain/avgLoss;
+  return 100 - (100/(1+rs));
+}
+
+// جلب بيانات الشموع (klines) لزوج وفريم
+async function fetchKlines(symbol, interval){
+  const url = `${API_BASE}/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=100`;
+  const resp = await fetch(url, {signal: abortController.signal});
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  return resp.json();
+}
+
+// جلب تريد 24h
+async function fetch24h(symbol){
+  const url = `${API_BASE}/ticker/24hr?symbol=${encodeURIComponent(symbol)}`;
+  const resp = await fetch(url, {signal: abortController.signal});
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  return resp.json();
+}
+
+// قائمة الأزواج - نحاول استخلاصها من API واحد لتسريع العملية
+async function fetchUSDTpairs(limit){
+  // جلب كل الأسعار ثم فلترة على USDT
+  const url = `${API_BASE}/ticker/24hr`;
+  const resp = await fetch(url, {signal: abortController.signal});
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const data = await resp.json();
+  const usdtPairs = data.filter(d => d.symbol.endsWith('USDT') && !d.symbol.endsWith('DOWNUSDT') && !d.symbol.endsWith('UPUSDT'));
+  return usdtPairs.slice(0, limit).map(d => d.symbol);
+}
+
+// معالجة زوج واحد: جلب klines 5m و15m وحساب RSI
+async function processSymbol(sym){
+  try{
+    const [k5, k15, t24] = await Promise.all([fetchKlines(sym,'5m'), fetchKlines(sym,'15m'), fetch24h(sym)]);
+    // تحويل إلى إغلاق السعر
+    const closes5 = k5.map(k=>parseFloat(k[4]));
+    const closes15 = k15.map(k=>parseFloat(k[4]));
+    const rsi5 = computeRSI(closes5,14);
+    const rsi15 = computeRSI(closes15,14);
+    return {symbol: sym, price: parseFloat(t24.lastPrice || closes5[closes5.length-1] || 0), rsi5, rsi15, quoteVolume: parseFloat(t24.quoteVolume||0)};
+  } catch(err){
+    // لا نقطع العمل بسبب خطأ في زوج واحد
+    log(`خطأ ${sym}: ${err.message}`);
+    return null;
+  }
+}
+
+// الفحص السريع باستخدام تقسيم إلى مجموعات (chunks) وتنفيذ متوازي
+async function runScan(){
+  const maxPairs = Math.max(10, Math.min(1000, parseInt(maxPairsInput.value) || 436));
+  const concurrency = Math.max(1, Math.min(50, parseInt(concurrencyInput.value) || 10));
+  const chunkDelay = Math.max(10, Math.min(5000, parseInt(chunkDelayInput.value) || 60));
+
+  statusEl.textContent = 'جاري جلب قائمة الأزواج...';
+  const startTime = Date.now();
+  const pairs = await fetchUSDTpairs(maxPairs);
+  statusEl.textContent = `جلب شمعات ${pairs.length}/${maxPairs}`;
+  log(`Start scan for ${pairs.length} pairs`);
+
+  // تنظف النتائج
+  resultsBody.innerHTML = '<tr><td colspan="5">جاري الفحص...</td></tr>';
+  let matches = [];
+  let processed = 0;
+
+  // تقسيم إلى مجموعات حسب حجم التوازي
+  for (let i = 0; i < pairs.length; i += concurrency){
+    if (abortController.signal.aborted) { log('Scan aborted'); return; }
+    const chunk = pairs.slice(i, i+concurrency);
+    statusEl.textContent = `جلب شمعات ${i+1}/${pairs.length}`;
+    // تنفيذ كل الطلبات في المجموعه بالتوازي
+    const results = await Promise.all(chunk.map(s => processSymbol(s)));
+    // فلتر النتائج الصحيحه والمطابقة
+    for (const r of results){
+      if (!r) continue;
+      processed++;
+      if (r.rsi5 !== null && r.rsi15 !== null && r.rsi5 >= RSI_THRESHOLD && r.rsi15 >= RSI_THRESHOLD){
+        matches.push(r);
+        // إضافة فوري إلى الجدول ليظهر أسرع للمستخدم
+        addResultRow(r);
+        // تشغيل صوت إذا مفعل
+        if (soundToggle.checked) try{ ding.play().catch(()=>{}); }catch(e){}
+      }
+    }
+    matchesCountEl.textContent = matches.length;
+    // تأخير قصير بين المجموعات لتقليل احتمالية الحظر
+    await sleep(chunkDelay);
+  }
+
+  const duration = ((Date.now() - startTime)/1000).toFixed(2);
+  lastScanEl.textContent = new Date().toLocaleTimeString();
+  lastDurationEl.textContent = duration;
+  statusEl.textContent = 'اكتمل الفحص';
+  log(`Scan completed in ${duration}s — matches: ${matches.length}`);
+
+  // إذا لم توجد نتائج نظهر رسالة
+  if (matches.length === 0) resultsBody.innerHTML = '<tr><td colspan="5">لا توجد نتائج.</td></tr>';
+}
+
+// إضافة صف نتيجة إلى الجدول
+function addResultRow(r){
+  // إزالة رسالة "لا توجد نتائج" إن وُجدت
+  if (resultsBody.children.length === 1 && resultsBody.children[0].children.length === 1){
+    resultsBody.innerHTML = '';
+  }
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td>${r.symbol}</td><td>${r.price.toFixed(6)}</td><td>${r.rsi5.toFixed(2)}</td><td>${r.rsi15.toFixed(2)}</td><td>${Number(r.quoteVolume).toLocaleString()}</td>`;
+  resultsBody.prepend(tr);
+}
+
+// تحكم في البدء والإيقاف
+startBtn.addEventListener('click', async ()=>{
+  if (abortController) { log('الفحص بالفعل يعمل'); return; }
+  abortController = new AbortController();
+  try{
+    // تنظيف واجهة النتائج
+    resultsBody.innerHTML = '<tr><td colspan="5">جاري الفحص...</td></tr>';
+    await runScan();
+    // جدولة تلقائي كل دقيقة
+    autoTimer = setInterval(()=>{
+      if (abortController) { // تأكّد أن الفحص ليس متوقف
+        // إبدأ مسح جديد باستعمال إلغاء وتحكم جديد
+        abortController.abort();
+        abortController = new AbortController();
+        // نطلق runScan لكنه لا ينتظر هنا — نريد استمرار توقيتات دقيقة
+        runScan().catch(err=>log('خطأ في مسح دوري: '+err.message));
+      }
+    }, AUTO_REFRESH_MS);
+  } catch(err){
+    if (err.name === 'AbortError') log('Scan aborted'); else log('خطأ عام: '+err.message);
+  }
+});
+
+stopBtn.addEventListener('click', ()=>{
+  if (abortController){ abortController.abort(); abortController = null; log('User stopped scanning'); statusEl.textContent = 'متوقف'; }
+  if (autoTimer){ clearInterval(autoTimer); autoTimer = null; }
+});
+
+refreshBtn.addEventListener('click', ()=>{
+  if (!abortController){ log('Start manual scan'); abortController = new AbortController(); runScan().finally(()=>{ abortController = null; }); }
+  else { log('يعمل فحص بالفعل'); }
+});
+
+// إعدادات عند التحميل
+window.addEventListener('beforeunload', ()=>{ if (abortController) abortController.abort(); });
+</script>
+
+
+</body></html>
